@@ -19,8 +19,12 @@ Layout:
   mouse wheel, dragging the scrollbar). Clicking a pane focuses it; clicking in the filter text also puts the cursor there. In JSON Input and Result, / starts an incremental search of that pane (smart-case; Enter
   keeps it, n / N jump to the next / previous match, Esc ends it). They are view-only (except that double-clicking a value in
   JSON Input adds `select(<full key path> == <value>)` at the front of the filter, or as an extra `and` in a
-  select that is already first; inside arrays `any(.items[]; ...)` is used; for an array input or slurp the
-  elements are the records and the filter starts with `.[] | select(...)`); load JSON via a file argument,
+  select that is already first (double-clicking the same value again removes it); inside arrays `any(.items[]; ...)` is used; for an array input or slurp the
+  elements are the records and the filter starts with `.[] | select(...)`). Double-clicking a key instead adds
+  `{key: <full key path>}` as the last stage of the filter (or as one more entry of an object that is already
+  last), so the output holds that key's value of each record; inside arrays the values are collected into an
+  array (`[.items[].id]`); a key that is already taken is named after its parents (`o.id`); double-clicking it
+  again removes it. Load JSON via a file argument,
   stdin, or Ctrl+F. On accepting (q in the JSON/Result panes, Ctrl+Q anywhere) the current filter is printed to
   stdout as: jq '<filter>'
   Empty input (empty or whitespace-only stdin or file) exits at once, silently, with status 0.

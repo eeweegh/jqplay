@@ -774,16 +774,30 @@ fn the_hotkey_letter_keeps_its_style_whether_or_not_the_option_is_on() {
     assert_ne!(on, rest_on, "the hotkey letter stands out from the label");
 }
 
-// Left-clicks on the input pane's content line `line`, as the terminal reports them.
-fn click_json_line(app: &mut jqplay::app::App, line: u16) {
-    let (x, y) = (app.rects.json.x + 3, app.rects.json.y + 1 + line);
+// Left-clicks on column `col` of the input pane's content line `line`, as the terminal reports them.
+fn click_json_at(app: &mut jqplay::app::App, line: u16, col: u16) {
+    let (x, y) = (app.rects.json.x + 1 + col, app.rects.json.y + 1 + line);
     mouse(app, MouseEventKind::Down(MouseButton::Left), x, y);
     mouse(app, MouseEventKind::Up(MouseButton::Left), x, y);
+}
+
+// The column right of any line of the sample documents: a click there is a click on the value.
+const VALUE_COL: u16 = 30;
+
+// Left-clicks on the value side of the input pane's content line `line`.
+fn click_json_line(app: &mut jqplay::app::App, line: u16) {
+    click_json_at(app, line, VALUE_COL);
 }
 
 fn double_click_json_line(app: &mut jqplay::app::App, line: u16) {
     click_json_line(app, line);
     click_json_line(app, line);
+    support::settle(app);
+}
+
+fn double_click_json_at(app: &mut jqplay::app::App, line: u16, col: u16) {
+    click_json_at(app, line, col);
+    click_json_at(app, line, col);
     support::settle(app);
 }
 
@@ -807,6 +821,22 @@ fn double_clicking_puts_the_select_in_front_of_a_plain_query() {
     render(&mut app, 100, 24);
     double_click_json_line(&mut app, 4);
     assert_eq!(app.editor.text(), "select(any(.users[]; .age == 31)) | .users[]");
+}
+
+#[test]
+fn double_clicking_a_value_again_takes_its_condition_out() {
+    let mut app = app_with(Some(SAMPLE), &["--filter", ".users[]"]);
+    render(&mut app, 100, 24);
+    double_click_json_line(&mut app, 7);
+    assert_eq!(app.editor.text(), "select(any(.users[]; .name == \"bob\")) | .users[]");
+    double_click_json_line(&mut app, 8);
+    assert_eq!(app.editor.text(), "select(any(.users[]; .name == \"bob\" and .age == 27)) | .users[]");
+    // Each click toggles its own condition, in whatever order.
+    double_click_json_line(&mut app, 7);
+    assert_eq!(app.editor.text(), "select(any(.users[]; .age == 27)) | .users[]");
+    double_click_json_line(&mut app, 8);
+    assert_eq!(app.editor.text(), ".users[]");
+    assert_eq!(app.status_message, "");
 }
 
 #[test]
@@ -877,6 +907,82 @@ fn two_clicks_in_one_array_of_a_record_must_hold_for_the_same_element() {
     double_click_json_line(&mut app, 4);
     assert_eq!(app.editor.text(), "select(any(.orders[]; .total == 9 and .id == 2 and .id == 1))");
     assert_eq!(app.results_pane.doc.text(), "");
+}
+
+// SAMPLE pretty-printed: line 7 is `      "name": "bob",` (the key and colon are columns 6-12), 11 is `  "count": 2`.
+#[test]
+fn double_clicking_a_key_adds_its_value_to_the_output() {
+    let mut app = app_with(Some(SAMPLE), &[]);
+    render(&mut app, 100, 24);
+    double_click_json_at(&mut app, 11, 4);
+    assert_eq!(app.editor.text(), "{count: .count}");
+    assert_eq!(app.results_pane.doc.text(), "{\n  \"count\": 2\n}");
+    // Keys inside an array are collected; value clicks still filter, and the select stays in front.
+    double_click_json_at(&mut app, 7, 8);
+    assert_eq!(app.editor.text(), "{count: .count, name: [.users[].name]}");
+    double_click_json_line(&mut app, 8);
+    assert_eq!(
+        app.editor.text(),
+        "select(any(.users[]; .age == 27)) | {count: .count, name: [.users[].name]}"
+    );
+    assert_eq!(
+        app.results_pane.doc.text(),
+        "{\n  \"count\": 2,\n  \"name\": [\n    \"ann\",\n    \"bob\"\n  ]\n}"
+    );
+    // The same key again takes it out.
+    double_click_json_at(&mut app, 11, 2);
+    assert_eq!(app.editor.text(), "select(any(.users[]; .age == 27)) | {name: [.users[].name]}");
+    double_click_json_at(&mut app, 7, 12);
+    assert_eq!(app.editor.text(), "select(any(.users[]; .age == 27))");
+    assert_eq!(app.focus, Focus::Json);
+    assert_eq!(app.status_message, "");
+}
+
+#[test]
+fn the_colon_ends_the_key_and_the_value_side_still_filters() {
+    let mut app = app_with(Some(SAMPLE), &[]);
+    render(&mut app, 100, 24);
+    // `  "count": 2`: columns 2-9 are the key and colon, column 10 is the space, 11 the value.
+    double_click_json_at(&mut app, 11, 9);
+    assert_eq!(app.editor.text(), "{count: .count}");
+    double_click_json_at(&mut app, 11, 11);
+    assert_eq!(app.editor.text(), "select(.count == 2) | {count: .count}");
+}
+
+#[test]
+fn a_container_key_is_projected_but_a_container_value_is_not_filtered() {
+    let mut app = app_with(Some(SAMPLE), &[]);
+    render(&mut app, 100, 24);
+    double_click_json_at(&mut app, 1, 3);
+    assert_eq!(app.editor.text(), "{users: .users}");
+    double_click_json_line(&mut app, 1);
+    assert_eq!(app.editor.text(), "{users: .users}");
+    assert!(app.status_message.starts_with("double-click a value"));
+}
+
+#[test]
+fn double_clicking_a_key_projects_it_for_each_record_of_a_stream() {
+    let mut app = app_with(Some(RECORDS), &["--filter", "select(.age == 27)"]);
+    render(&mut app, 100, 24);
+    // Line 11 is `    "city": "Brugge"` of the second record.
+    double_click_json_at(&mut app, 11, 5);
+    assert_eq!(app.editor.text(), "select(.age == 27) | {city: .addr.city}");
+    assert_eq!(app.results_pane.doc.text(), "{\n  \"city\": \"Brugge\"\n}");
+}
+
+#[test]
+fn the_key_column_follows_the_horizontal_scroll() {
+    let mut app = app_with(Some(SAMPLE), &[]);
+    // Narrow enough that the input pane (about 10 columns of text) scrolls sideways.
+    render(&mut app, 24, 24);
+    app.json_pane.scroll_x = 3;
+    render(&mut app, 24, 24);
+    assert_eq!(app.json_pane.scroll_x, 3, "the pane really is scrolled");
+    // Scrolled by three columns, the key of `  "count": 2` ends with its colon at screen column 6.
+    double_click_json_at(&mut app, 11, 6);
+    assert_eq!(app.editor.text(), "{count: .count}");
+    double_click_json_at(&mut app, 11, 7);
+    assert_eq!(app.editor.text(), "select(.count == 2) | {count: .count}");
 }
 
 #[test]

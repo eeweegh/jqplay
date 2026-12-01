@@ -1,4 +1,4 @@
-use super::pick::{add_constraint, pick};
+use super::pick::{add_constraint, add_projection, on_key, pick, pick_key};
 use super::{App, Focus};
 use crate::editor::{PROMPT_WIDTH, Unit};
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
@@ -90,7 +90,9 @@ impl App {
         self.selecting = true;
     }
 
-    // A double-click on a scalar of the input pane adds "that key has that value" to the query.
+    // A double-click on a key of the input pane adds that key's value to the output (`{key: value}` as the last
+    // stage, or takes it out again); one on a scalar value adds "that key has that value" to the query as a
+    // filter in front.
     fn click_input_pane(&mut self, at: Position) {
         let now = Instant::now();
         let previous = self.last_click.take();
@@ -105,9 +107,15 @@ impl App {
             return;
         }
         let line = self.json_pane.scroll_y + row;
-        match pick(&self.json_pane.doc, line) {
-            Some(picked) => {
-                let query = add_constraint(self.editor.text(), &picked);
+        let col = (self.json_pane.scroll_x + usize::from(at.x)).saturating_sub(usize::from(area.x) + 1);
+        let doc = &self.json_pane.doc;
+        let query = if on_key(doc, line, col) {
+            pick_key(doc, line).map(|projection| add_projection(self.editor.text(), &projection))
+        } else {
+            pick(doc, line).map(|picked| add_constraint(self.editor.text(), &picked))
+        };
+        match query {
+            Some(query) => {
                 self.editor.set_text(&query);
                 self.run_now();
             }

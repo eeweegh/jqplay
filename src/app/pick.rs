@@ -4,6 +4,7 @@
 // to a line is found from the indentation alone: the nearest line above with a smaller indent opens the
 // enclosing container.
 use crate::ansi::Document;
+use std::ops::Range;
 
 // What a double-click on a scalar of the input pane asks for, with full key paths from the record root:
 // the value at a path, or, for a value inside an array, that some element of the array satisfies the inner term
@@ -25,6 +26,7 @@ impl Term {
     }
 }
 
+// One step of the path to a line: an object key (as written in the document) or an array element.
 enum Seg {
     Key(String),
     Index,
@@ -33,40 +35,56 @@ enum Seg {
 struct Parsed {
     indent: usize,
     key: Option<String>,
+    // The columns the quoted key and its colon occupy on the line.
+    key_cols: Option<Range<usize>>,
     // The value text after the key, without the trailing comma.
     rest: String,
 }
 
-fn accessor(key: &str) -> String {
+fn is_ident(key: &str) -> bool {
     let mut chars = key.chars();
-    let ident = chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
-    if ident { format!(".{key}") } else { format!(".{}", serde_json::to_string(key).unwrap_or_default()) }
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn quoted(key: &str) -> String {
+    serde_json::to_string(key).unwrap_or_default()
+}
+
+fn accessor(key: &str) -> String {
+    if is_ident(key) { format!(".{key}") } else { format!(".{}", quoted(key)) }
+}
+
+// The byte index of the quote that closes the string `s` starts with.
+fn closing_quote(s: &str) -> Option<usize> {
+    let mut escaped = false;
+    s.char_indices().skip(1).find_map(|(at, c)| {
+        let closing = c == '"' && !escaped;
+        escaped = c == '\\' && !escaped;
+        closing.then_some(at)
+    })
 }
 
 fn parse_line(text: &str) -> Parsed {
     let trimmed = text.trim_start_matches(' ');
     let indent = text.len() - trimmed.len();
-    let mut key = None;
+    let (mut key, mut key_cols) = (None, None);
     let mut rest = trimmed;
-    if trimmed.starts_with('"') {
-        let mut escaped = false;
-        let end = trimmed.char_indices().skip(1).find(|&(_, c)| {
-            let closing = c == '"' && !escaped;
-            escaped = c == '\\' && !escaped;
-            closing
-        });
-        if let Some((end, _)) = end {
-            let after = &trimmed[end + 1..];
-            if let (Some(tail), Ok(k)) =
-                (after.strip_prefix(": "), serde_json::from_str::<String>(&trimmed[..=end]))
-            {
-                key = Some(k);
-                rest = tail;
-            }
-        }
+    if trimmed.starts_with('"')
+        && let Some(end) = closing_quote(trimmed)
+        && let Some(tail) = trimmed[end + 1..].strip_prefix(": ")
+        && let Ok(k) = serde_json::from_str::<String>(&trimmed[..=end])
+    {
+        key = Some(k);
+        key_cols = Some(indent..indent + trimmed[..=end].chars().count() + 1);
+        rest = tail;
     }
-    Parsed { indent, key, rest: rest.trim_end().strip_suffix(',').unwrap_or(rest.trim_end()).to_string() }
+    Parsed {
+        indent,
+        key,
+        key_cols,
+        rest: rest.trim_end().strip_suffix(',').unwrap_or(rest.trim_end()).to_string(),
+    }
 }
 
 fn is_scalar(value: &str) -> bool {
@@ -76,17 +94,12 @@ fn is_scalar(value: &str) -> bool {
 
 fn segment(p: &Parsed) -> Option<Seg> {
     // The root container (indent 0) is not an element of anything.
-    (p.indent > 0).then(|| p.key.as_deref().map_or(Seg::Index, |k| Seg::Key(accessor(k))))
+    (p.indent > 0).then(|| p.key.clone().map_or(Seg::Index, Seg::Key))
 }
 
-// The scalar on `line` of the pretty-printed `doc`, or None for containers, closing brackets and
-// out-of-range lines.
-pub fn pick(doc: &Document, line: usize) -> Option<Term> {
-    let clicked = parse_line(&doc.plain_line(line)?);
-    if !is_scalar(&clicked.rest) {
-        return None;
-    }
-    let mut segs: Vec<Seg> = segment(&clicked).into_iter().collect();
+// The path from the record root to `clicked`, which is the content of `line` of the pretty-printed `doc`.
+fn path_segs(doc: &Document, line: usize, clicked: &Parsed) -> Option<Vec<Seg>> {
+    let mut segs: Vec<Seg> = segment(clicked).into_iter().collect();
     let (mut indent, mut at) = (clicked.indent, line);
     while indent > 0 {
         let (j, parent) = (0..at).rev().find_map(|j| {
@@ -97,14 +110,31 @@ pub fn pick(doc: &Document, line: usize) -> Option<Term> {
         (indent, at) = (parent.indent, j);
     }
     segs.reverse();
+    Some(segs)
+}
+
+// Whether column `col` of line `line` of `doc` is on the key (and its colon) rather than on the value.
+pub fn on_key(doc: &Document, line: usize, col: usize) -> bool {
+    doc.plain_line(line)
+        .is_some_and(|text| parse_line(&text).key_cols.is_some_and(|cols| cols.contains(&col)))
+}
+
+// The scalar on `line` of the pretty-printed `doc`, or None for containers, closing brackets and
+// out-of-range lines.
+pub fn pick(doc: &Document, line: usize) -> Option<Term> {
+    let clicked = parse_line(&doc.plain_line(line)?);
+    if !is_scalar(&clicked.rest) {
+        return None;
+    }
+    let segs = path_segs(doc, line, &clicked)?;
     Some(term(&segs, clicked.rest))
 }
 
 fn keys(segs: &[Seg]) -> String {
     segs.iter()
         .map(|s| match s {
-            Seg::Key(a) => a.as_str(),
-            Seg::Index => "[]",
+            Seg::Key(k) => accessor(k),
+            Seg::Index => "[]".to_string(),
         })
         .collect()
 }
@@ -293,15 +323,63 @@ fn and_term(x: &str, term: &Term) -> String {
     format!("{x} and {}", term.render())
 }
 
+// `x` without `term` when `x` has it: as one of its `and` conditions, or for a term on an array element, inside
+// the `any(...)` over the same array (which goes away with its last condition). None when `x` does not have it.
+// The conditions joined by `and`; a single one needs no parentheses around it (they were put there to and it).
+fn join_conditions(pieces: &[&str]) -> String {
+    if let [only] = pieces
+        && let Some(inner) = only.strip_prefix('(').and_then(|r| r.strip_suffix(')'))
+        && matching_close(&code_chars(only), 0) == Some(only.len() - 1)
+    {
+        return inner.trim().to_string();
+    }
+    pieces.join(" and ")
+}
+
+fn without_term(x: &str, term: &Term) -> Option<String> {
+    if x.is_empty() || needs_parens(x) {
+        return None;
+    }
+    let pieces = conjuncts(x);
+    let rendered = term.render();
+    if let Some(i) = pieces.iter().position(|p| *p == rendered) {
+        let kept: Vec<&str> = pieces.iter().enumerate().filter(|(k, _)| *k != i).map(|(_, p)| *p).collect();
+        return Some(join_conditions(&kept));
+    }
+    let Term::Any { array, inner } = term else { return None };
+    pieces.iter().enumerate().find_map(|(i, piece)| {
+        let (a, y) = any_parts(piece).filter(|(a, _)| a == array)?;
+        let rest = without_term(y, inner)?;
+        let replaced = if rest.is_empty() { None } else { Some(format!("any({a}; {rest})")) };
+        let kept: Vec<&str> = pieces
+            .iter()
+            .enumerate()
+            .filter_map(|(k, p)| if k == i { replaced.as_deref() } else { Some(*p) })
+            .collect();
+        Some(join_conditions(&kept))
+    })
+}
+
+// What follows the first stage of `query`, without the pipe between them.
+fn after_first_stage(query: &str) -> &str {
+    let rest = query[first_stage(query).len()..].trim_start();
+    rest.strip_prefix('|').map_or(rest, str::trim_start)
+}
+
 // Adds `term` to a query that sees one record: a select that is the first stage takes it as an extra `and`
-// condition, otherwise a new select goes in front.
+// condition, otherwise a new select goes in front. When that select has the term already it is taken out
+// instead, and the select with it when it was the last condition.
 fn constrain(query: &str, term: &Term) -> String {
     if query.is_empty() {
         return format!("select({})", term.render());
     }
     let stage = first_stage(query);
     match select_arg(stage) {
-        Some(x) => format!("select({}){}", and_term(x, term), &query[stage.len()..]),
+        Some(x) => match without_term(x, term) {
+            Some(rest) if rest.is_empty() => after_first_stage(query).to_string(),
+            Some(rest) => format!("select({rest}){}", &query[stage.len()..]),
+            None => format!("select({}){}", and_term(x, term), &query[stage.len()..]),
+        },
         None => format!("select({}) | {query}", term.render()),
     }
 }
@@ -315,17 +393,200 @@ fn without_iteration(query: &str) -> &str {
     query[stage.len()..].trim_start().strip_prefix('|').map_or("", str::trim_start)
 }
 
-// The query with `term` added as a constraint that filters the input before anything else touches it. When
+// The query with `term` added as a constraint that filters the input before anything else touches it (or taken
+// out again, when it is there). When
 // the input is an array (a slurped stream), its elements are the records: a leading `.[] |` is kept or added
 // and everything after it is treated as for a stream of records.
 pub fn add_constraint(query: &str, term: &Term) -> String {
     let query = query.trim();
     match term {
         Term::Any { array, inner } if array == ".[]" => {
-            format!(".[] | {}", constrain(without_iteration(query), inner))
+            let constrained = constrain(without_iteration(query), inner);
+            if constrained.is_empty() { ".[]".to_string() } else { format!(".[] | {constrained}") }
         }
         _ => constrain(query, term),
     }
+}
+
+// What a double-click on a key of the input pane asks for: that key's value from every record in the output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Projection {
+    // The input is an array whose elements are the records (a slurped stream).
+    root_array: bool,
+    // The key names from the clicked key up to the record root, array levels left out.
+    names: Vec<String>,
+    // The value to project: `.a.b`, or `[.a[].b]` when the path runs through arrays.
+    expr: String,
+}
+
+// The key on `line` of the pretty-printed `doc` (its value may be anything), or None when the line has no key.
+pub fn pick_key(doc: &Document, line: usize) -> Option<Projection> {
+    let clicked = parse_line(&doc.plain_line(line)?);
+    clicked.key.as_ref()?;
+    let segs = path_segs(doc, line, &clicked)?;
+    let root_array = matches!(segs.first(), Some(Seg::Index));
+    let segs = if root_array { &segs[1..] } else { &segs[..] };
+    let names = segs
+        .iter()
+        .rev()
+        .filter_map(|s| match s {
+            Seg::Key(k) => Some(k.clone()),
+            Seg::Index => None,
+        })
+        .collect();
+    let path = keys(segs);
+    let path = if path.starts_with('[') { format!(".{path}") } else { path };
+    let expr = if segs.iter().any(|s| matches!(s, Seg::Index)) { format!("[{path}]") } else { path };
+    Some(Projection { root_array, names, expr })
+}
+
+// Between the key names of a path in a projection's name: `a.b.c.order`.
+const NAME_SEP: &str = ".";
+
+// The index just after the last top-level pipe of `query`, or 0.
+fn last_stage_start(query: &str) -> usize {
+    let code = code_chars(query);
+    let (mut nest, mut start) = (0_usize, 0);
+    for (i, c) in code.iter().enumerate() {
+        match c.ch {
+            '(' | '[' | '{' => nest += 1,
+            ')' | ']' | '}' => nest = nest.saturating_sub(1),
+            '|' if nest == 0 && !code.get(i + 1).is_some_and(|n| n.at == c.at + 1 && n.ch == '=') => {
+                start = c.at + 1;
+            }
+            _ => {}
+        }
+    }
+    start
+}
+
+// One `name: value` entry of an object construction.
+struct Entry<'a> {
+    raw: &'a str,
+    name: String,
+    value: &'a str,
+}
+
+fn entry(piece: &str) -> Option<Entry<'_>> {
+    let raw = piece.trim();
+    let (name, rest) = if raw.starts_with('"') {
+        let end = closing_quote(raw)?;
+        (serde_json::from_str::<String>(&raw[..=end]).ok()?, &raw[end + 1..])
+    } else {
+        let end = raw.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))?;
+        (raw[..end].to_string(), &raw[end..])
+    };
+    let value = rest.trim_start().strip_prefix(':')?.trim();
+    (!name.is_empty() && !value.is_empty()).then_some(Entry { raw, name, value })
+}
+
+// The entries of `stage` when it is exactly an object construction `{name: value, ...}` of plain entries.
+fn object_entries(stage: &str) -> Option<Vec<Entry<'_>>> {
+    let code = code_chars(stage);
+    let mut nest = 0_usize;
+    let closes_last = code.iter().enumerate().find_map(|(i, c)| {
+        match c.ch {
+            '(' | '[' | '{' => nest += 1,
+            ')' | ']' | '}' => nest = nest.saturating_sub(1),
+            _ => {}
+        }
+        (nest == 0).then_some(i == code.len() - 1 && c.ch == '}' && c.at == stage.len() - 1)
+    })?;
+    if !closes_last || !stage.starts_with('{') {
+        return None;
+    }
+    let body = &stage[1..stage.len() - 1];
+    if body.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    let (mut nest, mut from, mut pieces) = (0_usize, 0, Vec::new());
+    for c in code_chars(body) {
+        match c.ch {
+            '(' | '[' | '{' => nest += 1,
+            ')' | ']' | '}' => nest = nest.saturating_sub(1),
+            ',' if nest == 0 => {
+                pieces.push(&body[from..c.at]);
+                from = c.at + 1;
+            }
+            _ => {}
+        }
+    }
+    pieces.push(&body[from..]);
+    pieces.into_iter().map(entry).collect()
+}
+
+// `name` as an object key: bare when it is an identifier, quoted otherwise.
+fn key_text(name: &str) -> String {
+    if is_ident(name) { name.to_string() } else { quoted(name) }
+}
+
+// The name for a projected key that no entry in `used` has: the key itself, or when that is taken, the key
+// behind its ancestors' abbreviated names (`c.order`, `b.c.order`, `a.b.c.order`), with one letter each first
+// and then more.
+fn free_name(names: &[String], used: &[&str]) -> String {
+    let free = |n: &str| !used.contains(&n);
+    let leaf = names.first().map_or("", String::as_str);
+    if free(leaf) {
+        return leaf.to_string();
+    }
+    let ancestors = names.get(1..).unwrap_or_default();
+    let longest = ancestors.iter().map(|a| a.chars().count()).max().unwrap_or(0);
+    for letters in 1..=longest {
+        for depth in 1..=ancestors.len() {
+            let mut parts: Vec<String> =
+                ancestors[..depth].iter().rev().map(|a| a.chars().take(letters).collect()).collect();
+            parts.push(leaf.to_string());
+            let name = parts.join(NAME_SEP);
+            if free(&name) {
+                return name;
+            }
+        }
+    }
+    // At most `used.len()` suffixes are taken, so one of the first `used.len() + 1` is free.
+    (2..=used.len() + 2).map(|k| format!("{leaf}_{k}")).find(|n| free(n)).unwrap_or_default()
+}
+
+// `query` with the projection added to its last stage when that is an object construction of plain entries
+// (or removed from it when it is there already), else as a new last stage `| {name: value}`.
+fn project(query: &str, p: &Projection) -> String {
+    let tail = &query[last_stage_start(query)..];
+    let head = &query[..query.len() - tail.trim_start().len()];
+    let stage = tail.trim();
+    let new_entry = |used: &[&str]| format!("{}: {}", key_text(&free_name(&p.names, used)), p.expr);
+    let Some(entries) = object_entries(stage) else {
+        let new = format!("{{{}}}", new_entry(&[]));
+        return if query.is_empty() {
+            new
+        } else if stage.is_empty() {
+            format!("{query} {new}")
+        } else {
+            format!("{query} | {new}")
+        };
+    };
+    if let Some(at) = entries.iter().position(|e| e.value == p.expr) {
+        let kept: Vec<&str> =
+            entries.iter().enumerate().filter(|(i, _)| *i != at).map(|(_, e)| e.raw).collect();
+        if kept.is_empty() {
+            return head.trim_end().strip_suffix('|').unwrap_or(head).trim_end().to_string();
+        }
+        return format!("{head}{{{}}}", kept.join(", "));
+    }
+    let used: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+    let body = stage[1..stage.len() - 1].trim_end();
+    let separator = if entries.is_empty() { "" } else { ", " };
+    format!("{head}{{{}{separator}{}}}", body.trim_start(), new_entry(&used))
+}
+
+// The query with the key's value added to the output as `{name: value}`, which is the last stage; a
+// projection that is there already is removed instead. When the input is an array its elements are the records:
+// a leading `.[] |` is kept or added, as for a constraint.
+pub fn add_projection(query: &str, p: &Projection) -> String {
+    let query = query.trim();
+    if !p.root_array {
+        return project(query, p);
+    }
+    let projected = project(without_iteration(query), p);
+    if projected.is_empty() { ".[]".to_string() } else { format!(".[] | {projected}") }
 }
 
 #[cfg(test)]
@@ -572,5 +833,195 @@ mod tests {
             ".[] | select(any(.orders[]; .total == 9 and .id == 2)) | .id"
         );
         assert_eq!(add("", &id), ".[] | select(any(.orders[]; .id == 2))");
+    }
+
+    fn project_at(text: &str, needle: &str) -> Projection {
+        let doc = Document::plain(text);
+        let line = text.lines().position(|l| l.contains(needle)).unwrap();
+        pick_key(&doc, line).unwrap()
+    }
+
+    fn proj(query: &str, text: &str, needle: &str) -> String {
+        add_projection(query, &project_at(text, needle))
+    }
+
+    const NESTED: &str = r#"{
+  "id": 1,
+  "user": {
+    "id": 7,
+    "name": "x"
+  },
+  "order": {
+    "id": 9
+  },
+  "orders": [
+    {
+      "id": 2,
+      "lines": [
+        {
+          "sku": "s"
+        }
+      ]
+    }
+  ]
+}"#;
+
+    #[test]
+    fn a_key_is_projected_by_its_full_path() {
+        assert_eq!(proj("", NESTED, "\"name\""), "{name: .user.name}");
+        assert_eq!(proj("", NESTED, "\"user\""), "{user: .user}");
+        assert_eq!(proj("", "{\n  \"odd key\": 1\n}", "odd"), "{\"odd key\": .\"odd key\"}");
+    }
+
+    #[test]
+    fn keys_inside_arrays_are_collected() {
+        assert_eq!(proj("", NESTED, "\"sku\""), "{sku: [.orders[].lines[].sku]}");
+        assert_eq!(proj("", NESTED, "\"orders\""), "{orders: .orders}");
+    }
+
+    #[test]
+    fn a_projection_goes_last_and_is_extended() {
+        assert_eq!(proj("select(.a == 1)", NESTED, "\"name\""), "select(.a == 1) | {name: .user.name}");
+        assert_eq!(
+            proj("select(.a == 1) | {name: .user.name}", NESTED, "\"sku\""),
+            "select(.a == 1) | {name: .user.name, sku: [.orders[].lines[].sku]}"
+        );
+        assert_eq!(proj("{name: .user.name}", NESTED, "\"user\""), "{name: .user.name, user: .user}");
+    }
+
+    #[test]
+    fn a_projection_that_is_there_is_taken_out() {
+        let q = "select(.a == 1) | {name: .user.name, user: .user}";
+        assert_eq!(proj(q, NESTED, "\"name\""), "select(.a == 1) | {user: .user}");
+        assert_eq!(proj("select(.a == 1) | {name: .user.name}", NESTED, "\"name\""), "select(.a == 1)");
+        assert_eq!(proj("{name: .user.name}", NESTED, "\"name\""), "");
+    }
+
+    #[test]
+    fn a_stage_that_is_not_plain_entries_gets_a_new_stage() {
+        assert_eq!(proj(".users[] | .name", NESTED, "\"name\""), ".users[] | .name | {name: .user.name}");
+        assert_eq!(proj("{id}", NESTED, "\"name\""), "{id} | {name: .user.name}");
+        assert_eq!(proj("{a: 1}.a", NESTED, "\"name\""), "{a: 1}.a | {name: .user.name}");
+        assert_eq!(proj("select(.a)|", NESTED, "\"name\""), "select(.a)| {name: .user.name}");
+    }
+
+    #[test]
+    fn pipes_and_commas_inside_entries_do_not_split_them() {
+        assert_eq!(
+            proj("{a: (.x | f), b: [1, 2]}", NESTED, "\"name\""),
+            "{a: (.x | f), b: [1, 2], name: .user.name}"
+        );
+        assert_eq!(proj("{\"a,b\": \"|\"}", NESTED, "\"name\""), "{\"a,b\": \"|\", name: .user.name}");
+    }
+
+    #[test]
+    fn a_name_in_use_gets_its_ancestors_abbreviated() {
+        let q = proj("", NESTED, "\"id\": 7");
+        assert_eq!(q, "{id: .user.id}");
+        let q = proj(&q, NESTED, "\"id\": 9");
+        assert_eq!(q, "{id: .user.id, \"o.id\": .order.id}");
+        let q = proj(&q, NESTED, "\"id\": 2");
+        assert_eq!(q, "{id: .user.id, \"o.id\": .order.id, \"or.id\": [.orders[].id]}");
+    }
+
+    #[test]
+    fn abbreviations_grow_when_they_clash() {
+        let text = "{\n  \"ab\": {\n    \"id\": 1\n  },\n  \"ac\": {\n    \"id\": 2\n  },\n  \"id\": 3\n}";
+        let q = proj("{id: .id}", text, "\"id\": 1");
+        assert_eq!(q, "{id: .id, \"a.id\": .ab.id}");
+        let q = proj(&q, text, "\"id\": 2");
+        assert_eq!(q, "{id: .id, \"a.id\": .ab.id, \"ac.id\": .ac.id}");
+    }
+
+    #[test]
+    fn a_root_array_projects_its_elements() {
+        let text = "[\n  {\n    \"a\": 1\n  }\n]";
+        assert_eq!(proj("", text, "\"a\""), ".[] | {a: .a}");
+        assert_eq!(proj(".[] | select(.a == 1)", text, "\"a\""), ".[] | select(.a == 1) | {a: .a}");
+        assert_eq!(proj(".[] | {a: .a}", text, "\"a\""), ".[]");
+        let text = "[\n  [\n    {\n      \"a\": 1\n    }\n  ]\n]";
+        assert_eq!(proj("", text, "\"a\""), ".[] | {a: [.[].a]}");
+    }
+
+    #[test]
+    fn a_constraint_after_a_projection_goes_in_front() {
+        let q = proj("", NESTED, "\"name\"");
+        assert_eq!(add(&q, &eq(".id", "1")), "select(.id == 1) | {name: .user.name}");
+    }
+
+    #[test]
+    fn only_keys_are_projected() {
+        let doc = Document::plain(NESTED);
+        assert!(pick_key(&doc, 0).is_none(), "the root brace has no key");
+        assert!(pick_key(&doc, 99).is_none());
+        let text = "[\n  1\n]";
+        assert!(pick_key(&Document::plain(text), 1).is_none(), "array elements have no key");
+    }
+
+    #[test]
+    fn the_key_ends_at_its_colon() {
+        let doc = Document::plain(NESTED);
+        // Line 4 is `    "name": "x"`: the key and colon are columns 4..=10.
+        let hit = |col| on_key(&doc, 4, col);
+        assert!(!hit(3) && hit(4) && hit(10) && !hit(11) && !hit(14) && !hit(40));
+        assert!(!on_key(&doc, 0, 0), "the root brace");
+        assert!(on_key(&doc, 2, 2), "a container key counts too");
+    }
+
+    #[test]
+    fn a_condition_that_is_there_is_taken_out() {
+        let name = eq(".name", "\"bob\"");
+        assert_eq!(add("select(.name == \"bob\" and .age == 27) | .x", &name), "select(.age == 27) | .x");
+        assert_eq!(
+            add("select(.age == 27 and .name == \"bob\" and .a == 1)", &name),
+            "select(.age == 27 and .a == 1)"
+        );
+        // The last condition takes the select with it.
+        assert_eq!(add("select(.name == \"bob\") | .x | .y", &name), ".x | .y");
+        assert_eq!(add("select(.name == \"bob\")", &name), "");
+        // Only a condition of the first select counts, and only a whole one.
+        assert_eq!(
+            add(".x | select(.name == \"bob\")", &name),
+            "select(.name == \"bob\") | .x | select(.name == \"bob\")"
+        );
+        assert_eq!(
+            add("select(.name == \"bobby\")", &name),
+            "select(.name == \"bobby\" and .name == \"bob\")"
+        );
+    }
+
+    #[test]
+    fn a_condition_inside_an_any_is_taken_out_of_it() {
+        let a = any(".orders[]", eq(".id", "2"));
+        let both = "select(any(.orders[]; .total == 9 and .id == 2) and .n == 1)";
+        assert_eq!(add(both, &a), "select(any(.orders[]; .total == 9) and .n == 1)");
+        assert_eq!(add("select(any(.orders[]; .id == 2) and .n == 1)", &a), "select(.n == 1)");
+        assert_eq!(add("select(any(.orders[]; .id == 2))", &a), "");
+        let nested = any(".a[]", any(".b[]", eq(".c", "1")));
+        assert_eq!(
+            add("select(any(.a[]; any(.b[]; .c == 1 and .d == 2)))", &nested),
+            "select(any(.a[]; any(.b[]; .d == 2)))"
+        );
+        // Another array's any() is left alone.
+        assert_eq!(
+            add("select(any(.other[]; .id == 2))", &a),
+            "select(any(.other[]; .id == 2) and any(.orders[]; .id == 2))"
+        );
+    }
+
+    #[test]
+    fn a_condition_is_taken_out_of_a_select_that_needed_parentheses_once() {
+        let age = eq(".age", "27");
+        let q = add("select(.a == 1 or .b == 2)", &age);
+        assert_eq!(q, "select((.a == 1 or .b == 2) and .age == 27)");
+        assert_eq!(add(&q, &age), "select(.a == 1 or .b == 2)");
+    }
+
+    #[test]
+    fn taking_the_last_condition_out_of_a_root_array_query_keeps_the_iteration() {
+        let t = any(".[]", eq(".a", "1"));
+        assert_eq!(add(".[] | select(.a == 1 and .b == 2) | .x", &t), ".[] | select(.b == 2) | .x");
+        assert_eq!(add(".[] | select(.a == 1) | .x", &t), ".[] | .x");
+        assert_eq!(add(".[] | select(.a == 1)", &t), ".[]");
     }
 }
