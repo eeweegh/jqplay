@@ -47,7 +47,7 @@ pub fn run(cli: &Cli) -> Result<Outcome, Error> {
     let mut app = App::new(&settings, json);
     let outcome = run::event_loop(&mut app, settings.mouse);
     // Only a normal quit (accept) saves the history, whether or not the filter ran.
-    if matches!(outcome, Ok(Outcome::Clean(_))) {
+    if matches!(outcome, Ok(Outcome::Clean(..))) {
         app.save_history();
     }
     Ok(outcome?)

@@ -107,6 +107,20 @@ fn single_key_toggles_only_outside_filter_pane() {
 }
 
 #[test]
+fn accepting_carries_the_options_in_force() {
+    let mut app = app_with(Some(SAMPLE), &["--filter", ".count", "--raw", "--slurp"]);
+    focus_next(&mut app);
+    type_text(&mut app, "c");
+    type_text(&mut app, "r");
+    type_text(&mut app, "C");
+    type_text(&mut app, "q");
+    let Some(Outcome::Clean(filter, options)) = app.outcome() else { panic!("not accepted") };
+    assert_eq!(filter, ".count");
+    // Raw was turned off again, compact on; colour does not matter to the command.
+    assert_eq!(options.flags(), ["-c", "-s"]);
+}
+
+#[test]
 fn old_ctrl_toggles_are_gone() {
     let mut app = app_with(Some(SAMPLE), &[]);
     focus_next(&mut app);
@@ -120,7 +134,7 @@ fn old_ctrl_toggles_are_gone() {
 fn ctrl_q_returns_filter_and_ctrl_c_aborts() {
     let mut app = app_with(Some(SAMPLE), &["--filter", ".count"]);
     ctrl(&mut app, 'q');
-    assert_eq!(app.outcome(), Some(&Outcome::Clean(".count".into())));
+    assert_eq!(app.outcome(), Some(&Outcome::Clean(".count".into(), app.options)));
     let mut app = app_with(Some(SAMPLE), &[]);
     ctrl(&mut app, 'c');
     assert_eq!(app.outcome(), Some(&Outcome::Abort));
@@ -281,17 +295,17 @@ fn ctrl_q_anywhere_and_q_in_view_panes_accept_but_enter_does_not() {
     assert_eq!(app.outcome(), None);
     assert_eq!(app.editor.text(), ".count\n");
     ctrl(&mut app, 'q');
-    assert_eq!(app.outcome(), Some(&Outcome::Clean(".count\n".into())));
+    assert_eq!(app.outcome(), Some(&Outcome::Clean(".count\n".into(), app.options)));
     let mut app = app_with(Some(SAMPLE), &["--filter", ".count"]);
     ctrl(&mut app, 'q');
-    assert_eq!(app.outcome(), Some(&Outcome::Clean(".count".into())));
+    assert_eq!(app.outcome(), Some(&Outcome::Clean(".count".into(), app.options)));
     let mut app = app_with(Some(SAMPLE), &["--filter", ".count"]);
     type_text(&mut app, "q");
     assert_eq!(app.outcome(), None);
     assert_eq!(app.editor.text(), ".countq");
     focus_next(&mut app);
     type_text(&mut app, "q");
-    assert_eq!(app.outcome(), Some(&Outcome::Clean(".countq".into())));
+    assert_eq!(app.outcome(), Some(&Outcome::Clean(".countq".into(), app.options)));
 }
 
 #[test]
@@ -349,7 +363,7 @@ fn autopopup_skips_strings_and_exact_matches() {
     type_text(&mut app, ".count");
     assert!(!app.completion.open);
     ctrl(&mut app, 'q');
-    assert_eq!(app.outcome(), Some(&Outcome::Clean(".count".into())));
+    assert_eq!(app.outcome(), Some(&Outcome::Clean(".count".into(), app.options)));
 }
 
 #[test]
@@ -362,7 +376,7 @@ fn enter_with_popup_open_never_exits_even_if_selection_equals_token() {
     assert_eq!(app.outcome(), None);
     assert!(!app.completion.open);
     ctrl(&mut app, 'q');
-    assert_eq!(app.outcome(), Some(&Outcome::Clean(".users".into())));
+    assert_eq!(app.outcome(), Some(&Outcome::Clean(".users".into(), app.options)));
 }
 
 fn filter_rows(screen: &str) -> usize {
@@ -591,7 +605,7 @@ fn history_is_an_array_edited_in_place_and_saved_on_accept_only() {
     // Nothing is written until a normal quit.
     assert_eq!(std::fs::read_to_string(&file).unwrap(), r#"[".a", ".b"]"#);
     ctrl(&mut app, 'q');
-    assert!(matches!(app.outcome(), Some(Outcome::Clean(f)) if f == ".bx"));
+    assert!(matches!(app.outcome(), Some(Outcome::Clean(f, _)) if f == ".bx"));
     app.save_history();
     assert_eq!(FilterHistory::load(&file).entries(), [".a", ".b", ".bx", ""]);
 }

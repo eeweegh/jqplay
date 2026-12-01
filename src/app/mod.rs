@@ -37,7 +37,8 @@ pub enum Event {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    Clean(String),
+    // The accepted filter, with the options in force when it was accepted.
+    Clean(String, Options),
     Abort,
     // Empty input: nothing to explore, so the program exits silently with status 0.
     NoInput,

@@ -124,18 +124,40 @@ pub fn is_available() -> bool {
     Command::new("jq").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok()
 }
 
+impl Options {
+    // The flags that shape what jq prints or reads, without colour (that only matters on a screen).
+    pub fn flags(self) -> Vec<&'static str> {
+        [(self.raw, "-r"), (self.compact, "-c"), (self.sort_keys, "-S"), (self.slurp, "-s")]
+            .into_iter()
+            .filter_map(|(on, flag)| on.then_some(flag))
+            .collect()
+    }
+}
+
+// The jq command line that gives the output the options and the filter give here.
+pub fn command_line(filter: &str, options: Options) -> String {
+    let mut words = vec!["jq".to_string()];
+    words.extend(options.flags().into_iter().map(String::from));
+    words.push(shell_quote(&program(filter)));
+    words.join(" ")
+}
+
+// jq reads an argument starting with '-' as an option; a leading space makes it the program (the
+// portable way: jq 1.6 does not accept `--` before the program).
+fn program(filter: &str) -> String {
+    if filter.starts_with('-') { format!(" {filter}") } else { filter.to_string() }
+}
+
+// `text` as one word for a POSIX shell: in single quotes, which take everything literally except a single
+// quote itself; that one closes the quotes, is escaped, and reopens them.
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
 pub fn build_argv(filter: &str, options: Options) -> Vec<String> {
     let mut argv = vec![if options.color { "-C" } else { "-M" }.to_string()];
-    for (on, flag) in
-        [(options.raw, "-r"), (options.compact, "-c"), (options.sort_keys, "-S"), (options.slurp, "-s")]
-    {
-        if on {
-            argv.push(flag.to_string());
-        }
-    }
-    // jq reads an argument starting with '-' as an option; a leading space makes it the program (the
-    // portable way: jq 1.6 does not accept `--` before the program).
-    argv.push(if filter.starts_with('-') { format!(" {filter}") } else { filter.to_string() });
+    argv.extend(options.flags().into_iter().map(String::from));
+    argv.push(program(filter));
     argv
 }
 
@@ -225,6 +247,43 @@ pub fn paths(json: &str, slurp: bool, handle: &Handle) -> Result<Vec<String>, Ou
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_command_line_has_the_flags_but_not_the_colour() {
+        assert_eq!(command_line(".a", Options::default()), "jq '.a'");
+        let o = Options { raw: true, compact: true, sort_keys: true, slurp: true, color: true };
+        assert_eq!(command_line(".a | .b", o), "jq -r -c -S -s '.a | .b'");
+        let o = Options { slurp: true, ..Options::default() };
+        assert_eq!(command_line(".", o), "jq -s '.'");
+    }
+
+    #[test]
+    fn the_command_line_is_valid_shell_input() {
+        let o = Options::default();
+        assert_eq!(command_line(r#"select(.b == "it's")"#, o), r#"jq 'select(.b == "it'\''s")'"#);
+        assert_eq!(command_line("''", o), r"jq ''\'''\'''");
+        // A filter that starts with a dash would be an option; a leading space makes it the program.
+        assert_eq!(command_line("-1", o), "jq ' -1'");
+        // Everything else is literal inside single quotes.
+        assert_eq!(command_line("\"$HOME\" `x` \\n\n.a", o), "jq '\"$HOME\" `x` \\n\n.a'");
+    }
+
+    // The printed command, run by a real shell, does what the filter does here.
+    #[test]
+    fn a_shell_hands_the_filter_to_jq_unchanged() {
+        if !is_available() {
+            return;
+        }
+        let options = Options { compact: true, ..Options::default() };
+        let json = r#"{"a":1}"#;
+        for filter in ["\"it's\"", "\"a\" + \"'b'\"", "-1", "\"$HOME `id` \\\\ !x\"", ".a\n| . + 1", "''"] {
+            let line = format!("printf '%s' '{json}' | {}", command_line(filter, options));
+            let shell = Command::new("sh").arg("-c").arg(line).output().expect("sh runs");
+            let here = run_filter(json, filter, options, &Handle::default());
+            assert_eq!(String::from_utf8_lossy(&shell.stdout), here.stdout, "{filter}");
+            assert_eq!(Status::Exited(shell.status.code().unwrap_or(-1)), here.status, "{filter}");
+        }
+    }
 
     #[test]
     fn argv_orders_flags_then_filter() {

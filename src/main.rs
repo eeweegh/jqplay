@@ -20,8 +20,8 @@ fn main() -> ExitCode {
         None => {}
     }
     match jqplay::run(&cli) {
-        Ok(Outcome::Clean(filter)) => {
-            println!("jq '{filter}'");
+        Ok(Outcome::Clean(filter, options)) => {
+            println!("{}", jqplay::jq::command_line(&filter, options));
             ExitCode::SUCCESS
         }
         Ok(Outcome::NoInput) => ExitCode::SUCCESS,

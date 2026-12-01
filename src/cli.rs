@@ -26,7 +26,7 @@ Layout:
   array (`[.items[].id]`); a key that is already taken is named after its parents (`o.id`); double-clicking it
   again removes it. Load JSON via a file argument,
   stdin, or Ctrl+F. On accepting (q in the JSON/Result panes, Ctrl+Q anywhere) the current filter is printed to
-  stdout as: jq '<filter>'
+  stdout as: jq [-r] [-c] [-S] [-s] '<filter>', with the flags that are on (colour is left out)
   Empty input (empty or whitespace-only stdin or file) exits at once, silently, with status 0.
   When stdout is not a terminal (a pipe or file), jqplay opens no UI and copies its input to stdout unchanged.
 

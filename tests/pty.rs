@@ -64,6 +64,15 @@ fn ctrl_q_prints_filter_and_exits_zero() {
 }
 
 #[test]
+fn the_printed_command_has_the_flags_in_force() {
+    let mut s = spawn(&["--filter", ".a", "--raw", "--slurp", "tests/data/small.json"], None);
+    pause();
+    s.send(CTRL_Q).unwrap();
+    s.expect("jq -r -s '.a'").unwrap();
+    s.expect(Eof).unwrap();
+}
+
+#[test]
 fn ctrl_c_exits_without_printing_filter() {
     let mut s = spawn(&["--filter", ".a", "tests/data/small.json"], None);
     pause();

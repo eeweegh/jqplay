@@ -259,7 +259,7 @@ impl App {
     }
 
     pub(super) fn accept(&mut self) {
-        self.outcome = Some(Outcome::Clean(self.editor.text().to_string()));
+        self.outcome = Some(Outcome::Clean(self.editor.text().to_string(), self.options));
     }
 
     // Single-key option toggles (plus `q` to accept); only reachable from the JSON and Result panes.
