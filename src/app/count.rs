@@ -1,6 +1,7 @@
 // The item count of the result pane, the counterpart of the input's count in the status bar.
 use crate::ansi::strip_ansi;
-use serde_json::Value;
+use serde::Deserialize;
+use serde::de::{Deserializer, IgnoredAny, SeqAccess, Visitor};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResultCount {
@@ -20,24 +21,50 @@ impl std::fmt::Display for ResultCount {
     }
 }
 
-// `stdout` is jq's output of a successful run (colour codes allowed); None when it is not a JSON stream.
+// The number of elements of an array, read without keeping them.
+struct ArrayLen(usize);
+
+impl<'de> Deserialize<'de> for ArrayLen {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Count;
+        impl<'de> Visitor<'de> for Count {
+            type Value = ArrayLen;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an array")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ArrayLen, A::Error> {
+                let mut len = 0;
+                while seq.next_element::<IgnoredAny>()?.is_some() {
+                    len += 1;
+                }
+                Ok(ArrayLen(len))
+            }
+        }
+        deserializer.deserialize_seq(Count)
+    }
+}
+
+// `stdout` is jq's output of a successful run (colour codes allowed); None when it is not a JSON stream. Nothing
+// is built from the values, so a large result costs a scan, not a tree in memory.
 pub fn count_results(stdout: &str, raw: bool) -> Option<ResultCount> {
     let text = strip_ansi(stdout);
     if raw {
         return Some(ResultCount::Lines(text.lines().count()));
     }
-    let (mut count, mut first) = (0, None);
-    for value in serde_json::Deserializer::from_str(&text).into_iter::<Value>() {
-        let value = value.ok()?;
-        if count == 0 {
-            first = Some(value);
-        }
+    let mut count = 0;
+    for value in serde_json::Deserializer::from_str(&text).into_iter::<IgnoredAny>() {
+        value.ok()?;
         count += 1;
     }
-    Some(ResultCount::Items(match (count, first) {
-        (1, Some(Value::Array(items))) => items.len(),
-        (n, _) => n,
-    }))
+    // A lone array counts its elements.
+    if count == 1
+        && let Ok(ArrayLen(len)) = serde_json::from_str(&text)
+    {
+        return Some(ResultCount::Items(len));
+    }
+    Some(ResultCount::Items(count))
 }
 
 #[cfg(test)]

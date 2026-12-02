@@ -393,6 +393,41 @@ fn with_autocomplete_off_paths_are_looked_up_only_when_asked_for() {
 }
 
 #[test]
+fn a_filter_that_never_stops_printing_ends_with_a_message_instead_of_filling_memory() {
+    let mut app = app_with(Some(SAMPLE), &["--filter", "range(1000000000000)"]);
+    assert!(app.results_pane.error);
+    let text = app.results_pane.doc.text();
+    assert!(text.contains("more than 64 MiB") && text.contains("limit("), "{text}");
+    // The app still works: the next filter runs.
+    for _ in 0..20 {
+        press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+    }
+    type_text(&mut app, ".count");
+    flush_debounce(&mut app);
+    assert!(!app.results_pane.error);
+    assert_eq!(app.results_pane.doc.text(), "2");
+}
+
+// The documents are laid out on the worker thread for the colour setting of the moment; changing it must
+// still show the other layout.
+#[test]
+fn toggling_colour_relays_out_the_panes_prepared_without_it() {
+    let coloured = |app: &jqplay::app::App| {
+        app.json_pane.doc.window(0, 3, 0, 80).iter().flat_map(|l| &l.spans).any(|s| s.style.fg.is_some())
+    };
+    let mut app = app_with(Some(SAMPLE), &["--filter", ".users"]);
+    assert!(!coloured(&app));
+    focus_next(&mut app);
+    press(&mut app, KeyCode::Char('C'), KeyModifiers::NONE);
+    assert!(coloured(&app));
+    assert!(
+        app.results_pane.doc.window(0, 3, 0, 80).iter().flat_map(|l| &l.spans).any(|s| s.style.fg.is_some())
+    );
+    press(&mut app, KeyCode::Char('C'), KeyModifiers::NONE);
+    assert!(!coloured(&app));
+}
+
+#[test]
 fn autopopup_skips_strings_and_exact_matches() {
     let mut app = app_with(Some(SAMPLE), &[]);
     type_text(&mut app, "select(.name == \"a");

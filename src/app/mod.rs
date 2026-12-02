@@ -12,11 +12,11 @@ use crate::config::Settings;
 use crate::editor::{LineEditor, Unit};
 use crate::history::FilterHistory;
 use crate::job::JobKind;
-use crate::job::{Job, Reply};
+use crate::job::{Job, Reply, Shown};
 use crate::jq::{Options, Output};
 use crate::theme::Theme;
 pub use completion::MAX_VISIBLE_ROWS;
-pub use count::ResultCount;
+pub use count::{ResultCount, count_results};
 use jobs::{Cache, InFlight, InputKey, RunKey};
 pub use mouse::split_for_column;
 pub use pane::{Pane, Search, SearchMode};
@@ -107,8 +107,8 @@ pub struct App {
     completion_pending: bool,
     timeout: Duration,
     validity: Cache<u64, Output>,
-    pretty: Cache<InputKey, Output>,
-    run: Cache<RunKey, Output>,
+    pretty: Cache<InputKey, Shown>,
+    run: Cache<RunKey, Shown>,
     result_count: Cache<RunKey, ResultCount>,
     // What the two panes were last built from (the cache key and the colour setting), so a refresh that
     // changes neither does not rebuild their documents.

@@ -10,6 +10,17 @@ use std::time::Duration;
 // A jq run that takes longer than this is killed, so a filter that never ends cannot hold its slot forever.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
+const MIB: usize = 1024 * 1024;
+
+// jq's output is held in memory, so a filter that never stops printing (`repeat(.)`, `range(1e12)`) must not be
+// allowed to fill it: such a run is killed once its output passes this many bytes, or, for a large input,
+// eight times the input's size (printing it again, indented and coloured, needs that much room).
+pub const OUTPUT_FLOOR: usize = 64 * MIB;
+
+pub fn output_limit(input_len: usize) -> usize {
+    OUTPUT_FLOOR.max(input_len.saturating_mul(8))
+}
+
 // Lists every path in the input as a jq-style accessor (`.a.b`, `.a[]`, `.a."odd key"`), for completion.
 pub const JQPATHS_EXPR: &str = r#"
 [
@@ -40,6 +51,8 @@ pub enum Status {
     Killed,
     SpawnFailed,
     TimedOut,
+    // Printed more than the limit allows, so it was stopped (see `output_limit`).
+    TooLarge,
     // Stopped because a newer request superseded it, or because the app is quitting.
     Cancelled,
 }
@@ -69,6 +82,7 @@ impl Output {
 enum Stop {
     Cancelled,
     TimedOut,
+    TooLarge,
 }
 
 #[derive(Debug, Default)]
@@ -168,8 +182,9 @@ pub fn build_argv(filter: &str, options: Options) -> Vec<String> {
     argv
 }
 
-// Feeds stdin from a thread so large inputs and outputs cannot deadlock on full pipes.
-fn run(args: &[String], input: &str, handle: &Handle) -> Output {
+// Feeds stdin from a thread so large inputs and outputs cannot deadlock on full pipes. Stops jq when it prints
+// more than `limit` bytes.
+fn run(args: &[String], input: &str, handle: &Handle, limit: usize) -> Output {
     let spawned = Command::new("jq")
         .args(args)
         .stdin(Stdio::piped())
@@ -200,7 +215,11 @@ fn run(args: &[String], input: &str, handle: &Handle) -> Output {
             buf
         });
         let mut out_buf = Vec::new();
-        let _ = stdout.read_to_end(&mut out_buf);
+        // One byte more than the limit tells "exactly at it" from "past it".
+        let _ = stdout.by_ref().take(limit as u64 + 1).read_to_end(&mut out_buf);
+        if out_buf.len() > limit {
+            handle.stop(Stop::TooLarge);
+        }
         drop(done);
         (out_buf, err_reader.join().unwrap_or_default())
     });
@@ -212,12 +231,24 @@ fn run(args: &[String], input: &str, handle: &Handle) -> Output {
         (Some(Stop::TimedOut), _) => {
             Output::failed(Status::TimedOut, format!("jq timed out after {}s", timeout.as_secs()))
         }
+        (Some(Stop::TooLarge), _) => Output::failed(
+            Status::TooLarge,
+            format!(
+                "jq printed more than {} MiB and was stopped; narrow the filter, for example with limit(...)",
+                limit / MIB
+            ),
+        ),
         (None, exit) => Output {
             status: exit.map_or(Status::Killed, Status::Exited),
-            stdout: String::from_utf8_lossy(&out_buf).into_owned(),
-            stderr: String::from_utf8_lossy(&err_buf).into_owned(),
+            stdout: lossy(out_buf),
+            stderr: lossy(err_buf),
         },
     }
+}
+
+// The bytes as text, without a copy when they are valid UTF-8 (they nearly always are).
+fn lossy(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 // Items of the input: a lone top-level array counts its elements, otherwise the top-level values.
@@ -225,11 +256,11 @@ const COUNT_EXPR: &str = r#"if length == 1 and (.[0] | type) == "array" then .[0
 
 // Succeeds iff the input parses; stdout then holds the item count.
 pub fn validate(json: &str, handle: &Handle) -> Output {
-    run(&["-e".into(), "-s".into(), COUNT_EXPR.into()], json, handle)
+    run(&["-e".into(), "-s".into(), COUNT_EXPR.into()], json, handle, OUTPUT_FLOOR)
 }
 
 pub fn run_filter(json: &str, filter: &str, options: Options, handle: &Handle) -> Output {
-    run(&build_argv(filter, options), json, handle)
+    run(&build_argv(filter, options), json, handle, output_limit(json.len()))
 }
 
 pub fn pretty(json: &str, slurp: bool, handle: &Handle) -> Output {
@@ -248,7 +279,7 @@ pub fn paths(json: &str, slurp: bool, handle: &Handle) -> Result<Vec<String>, Ou
         args.push("-s".into());
     }
     args.push(JQPATHS_EXPR.into());
-    let out = run(&args, json, handle);
+    let out = run(&args, json, handle, output_limit(json.len()));
     if !out.ok() {
         return Err(out);
     }
@@ -485,7 +516,7 @@ mod tests {
                     args.push("-s".into());
                 }
                 args.push(JQPATHS_EXPR.into());
-                let out = run(&args, input, &Handle::default());
+                let out = run(&args, input, &Handle::default(), OUTPUT_FLOOR);
                 let mut seen = HashSet::new();
                 let want: Vec<String> =
                     out.stdout.lines().filter(|l| seen.insert(*l)).map(str::to_string).collect();
@@ -513,5 +544,35 @@ mod tests {
         let big = format!("[{}]", vec!["1"; 3 * CANCEL_CHECK_EVERY].join(","));
         let out = paths(&big, false, &handle).unwrap_err();
         assert!(out.cancelled());
+    }
+
+    #[test]
+    fn the_output_limit_has_a_floor_and_grows_with_the_input() {
+        assert_eq!(output_limit(0), OUTPUT_FLOOR);
+        assert_eq!(output_limit(OUTPUT_FLOOR), OUTPUT_FLOOR * 8);
+    }
+
+    #[test]
+    fn a_filter_that_prints_without_end_is_stopped_at_the_limit() {
+        if !is_available() {
+            return;
+        }
+        let args = ["-n".to_string(), "range(1000000000)".to_string()];
+        let started = std::time::Instant::now();
+        let out = run(&args, "", &Handle::default(), 10_000);
+        assert_eq!(out.status, Status::TooLarge, "{out:?}");
+        assert!(out.stdout.is_empty() && out.stderr.contains("more than 0 MiB"), "{out:?}");
+        assert!(started.elapsed() < Duration::from_secs(10), "jq kept running");
+    }
+
+    #[test]
+    fn output_exactly_at_the_limit_is_kept() {
+        if !is_available() {
+            return;
+        }
+        // `"abc"` printed raw is 4 bytes with its newline.
+        let args = ["-n".to_string(), "-r".to_string(), "\"abc\"".to_string()];
+        assert_eq!(run(&args, "", &Handle::default(), 4).stdout, "abc\n");
+        assert_eq!(run(&args, "", &Handle::default(), 3).status, Status::TooLarge);
     }
 }

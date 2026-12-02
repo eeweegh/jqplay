@@ -1,4 +1,3 @@
-use super::count::count_results;
 use super::{App, DEBOUNCE, Focus};
 use crate::ansi::Document;
 use crate::job::{Job, JobKind, JobResult, Reply};
@@ -48,8 +47,8 @@ pub(super) struct InFlight {
     pub(super) handle: Handle,
 }
 
-fn error_doc(stderr: &str, fallback: &str) -> Document {
-    Document::plain(if stderr.trim().is_empty() { fallback } else { stderr })
+fn error_doc(stderr: &str, fallback: &str) -> Arc<Document> {
+    Arc::new(Document::plain(if stderr.trim().is_empty() { fallback } else { stderr }))
 }
 
 impl App {
@@ -88,6 +87,7 @@ impl App {
                     json: Arc::clone(&self.json),
                     kind,
                     handle,
+                    color: self.options.color,
                 });
             }
             // The running job answers something no longer asked: stop it; its reply frees the slot and
@@ -132,15 +132,15 @@ impl App {
         if !reply.result.cancelled() && reply.generation == self.generation {
             match (reply.kind, reply.result) {
                 (JobKind::Validate, JobResult::Output(out)) => self.validity.set(reply.generation, out),
-                (JobKind::Pretty { slurp }, JobResult::Output(out)) if slurp == self.options.slurp => {
+                (JobKind::Pretty { slurp }, JobResult::Shown(shown)) if slurp == self.options.slurp => {
                     self.json_pane_built = None;
-                    self.pretty.set((reply.generation, slurp), out);
+                    self.pretty.set((reply.generation, slurp), shown);
                 }
-                (JobKind::Run { filter, options }, JobResult::Output(out)) => {
+                (JobKind::Run { filter, options }, JobResult::Shown(shown)) => {
                     let key = (reply.generation, filter, options);
                     if key == self.run_key() {
                         self.results_built = None;
-                        self.run.set(key, out);
+                        self.run.set(key, shown);
                     }
                 }
                 (JobKind::Paths { slurp }, JobResult::Paths(res)) if slurp == self.options.slurp => {
@@ -158,19 +158,19 @@ impl App {
     pub(super) fn rebuild_json_pane(&mut self) {
         if self.blank_json() {
             self.json_pane_built = None;
-            return self.json_pane.set(Document::default(), false);
+            return self.json_pane.set(Arc::default(), false);
         }
         // The pane already shows this input, in this colour: nothing to rebuild.
         let built = (self.input_key(), self.options.color);
         if self.json_pane_built.as_ref() == Some(&built) {
             return;
         }
-        let Some(out) = self.pretty.get(&self.input_key()) else { return };
+        let Some(shown) = self.pretty.get(&self.input_key()) else { return };
         self.json_pane_built = Some(built);
-        let (doc, error) = if out.ok() {
-            (Document::new(&out.stdout, self.options.color), false)
+        let (doc, error) = if shown.output.ok() {
+            (shown.document(self.options.color), false)
         } else {
-            (error_doc(&out.stderr, "jq error"), true)
+            (error_doc(&shown.output.stderr, "jq error"), true)
         };
         self.json_pane.set(doc, error);
     }
@@ -181,7 +181,7 @@ impl App {
             self.json_valid = true;
             self.json_count = None;
             self.result_count = Cache::default();
-            return self.results_pane.set(Document::default(), false);
+            return self.results_pane.set(Arc::default(), false);
         }
         let Some(validity) = self.validity.get(&self.generation) else { return };
         self.json_valid = validity.ok();
@@ -195,13 +195,13 @@ impl App {
         if self.applied_filter.trim().is_empty() {
             self.results_built = None;
             self.result_count = Cache::default();
-            return self.results_pane.set(Document::default(), false);
+            return self.results_pane.set(Arc::default(), false);
         }
-        let Some(out) = self.run.get(&self.run_key()) else { return };
-        if out.ok() {
+        let Some(shown) = self.run.get(&self.run_key()) else { return };
+        if shown.output.ok() {
             let key = self.run_key();
             if self.result_count.is_stale(&key) {
-                match count_results(&out.stdout, self.options.raw) {
+                match shown.count {
                     Some(count) => self.result_count.set(key.clone(), count),
                     None => self.result_count = Cache::default(),
                 }
@@ -209,13 +209,13 @@ impl App {
             // The pane already shows this run, in this colour: nothing to rebuild.
             let built = (key, self.options.color);
             if self.results_built.as_ref() != Some(&built) {
-                self.results_pane.set(Document::new(&out.stdout, self.options.color), false);
+                self.results_pane.set(shown.document(self.options.color), false);
                 self.results_built = Some(built);
             }
         } else {
             self.results_built = None;
             self.result_count = Cache::default();
-            self.results_pane.set(error_doc(&out.stderr, "jq error"), true);
+            self.results_pane.set(error_doc(&shown.output.stderr, "jq error"), true);
         }
     }
 

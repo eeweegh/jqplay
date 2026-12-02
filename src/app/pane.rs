@@ -2,6 +2,7 @@ use super::keys::is_plain_char;
 use crate::ansi::{Document, Match};
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::Rect;
+use std::sync::Arc;
 
 const WHEEL_STEP: usize = 3;
 
@@ -21,7 +22,7 @@ pub struct Search {
 
 #[derive(Debug, Default)]
 pub struct Pane {
-    pub doc: Document,
+    pub doc: Arc<Document>,
     pub error: bool,
     pub scroll_y: usize,
     pub scroll_x: usize,
@@ -34,8 +35,8 @@ pub struct Pane {
 
 impl Pane {
     // Replaces the content, returning to the top only when it actually changed.
-    pub(super) fn set(&mut self, doc: Document, error: bool) {
-        let changed = doc.text() != self.doc.text() || error != self.error;
+    pub(super) fn set(&mut self, doc: Arc<Document>, error: bool) {
+        let changed = error != self.error || (!Arc::ptr_eq(&doc, &self.doc) && doc.text() != self.doc.text());
         if changed {
             self.scroll_y = 0;
             self.scroll_x = 0;

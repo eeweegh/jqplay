@@ -58,7 +58,7 @@ impl App {
         if self.blank_json() || !self.json_valid || self.editor.text().trim().is_empty() {
             return None;
         }
-        let out = self.run.get(&self.run_key())?;
+        let out = &self.run.get(&self.run_key())?.output;
         out.ok().then(|| strip_ansi(&out.stdout))
     }
 
@@ -66,7 +66,7 @@ impl App {
         if self.blank_json() || !self.json_valid {
             return None;
         }
-        let out = self.pretty.get(&self.input_key())?;
+        let out = &self.pretty.get(&self.input_key())?.output;
         out.ok().then(|| strip_ansi(&out.stdout))
     }
 
