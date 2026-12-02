@@ -226,3 +226,32 @@ fn quitting_stops_a_jq_that_never_ends() {
     }
     panic!("jq outlived jqplay");
 }
+
+// Sends SIGTERM to the jqplay whose command line starts with the binary path and `--filter`.
+fn terminate_jqplay() {
+    let pattern = format!("^{} --filter", env!("CARGO_BIN_EXE_jqplay"));
+    assert!(Command::new("pkill").args(["-TERM", "-f", &pattern]).status().unwrap().success());
+}
+
+#[test]
+fn sigterm_restores_the_terminal_and_stops_jq() {
+    let marker = format!("jqplay-term-{}", std::process::id());
+    let filter = format!("until(false; .) | \"{marker}\"");
+    // As above: the shell outlives jqplay, so only jqplay itself can clean up.
+    let mut shell = Command::new("sh");
+    shell.arg("-c").arg("\"$0\" \"$@\"; sleep 8").arg(env!("CARGO_BIN_EXE_jqplay"));
+    let mut s = start(shell, &["--filter", &filter, "tests/data/small.json"]);
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(jq_running(&marker), "the runaway jq never started, so the test proves nothing");
+    terminate_jqplay();
+    // Mouse capture off and the alternate screen left: the shell gets a usable terminal back.
+    s.expect("\x1b[?1000l").unwrap();
+    s.expect("\x1b[?1049l").unwrap();
+    for _ in 0..40 {
+        if !jq_running(&marker) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("jq outlived jqplay");
+}

@@ -33,6 +33,8 @@ pub const DEBOUNCE: Duration = Duration::from_millis(300);
 pub enum Event {
     Term(TermEvent),
     Reply(Reply),
+    // SIGTERM or SIGHUP: the process was asked to end, so quit the way Ctrl+C does.
+    Terminate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,6 +199,7 @@ impl App {
     pub fn handle(&mut self, event: Event) {
         match event {
             Event::Reply(reply) => self.on_reply(reply),
+            Event::Terminate => self.outcome = Some(Outcome::Abort),
             Event::Term(TermEvent::Key(key)) if key.kind != KeyEventKind::Release => self.on_key(&key),
             Event::Term(TermEvent::Mouse(mouse)) => self.on_mouse(mouse),
             Event::Term(TermEvent::Paste(text)) => self.on_paste(&text),

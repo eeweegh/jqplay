@@ -2,6 +2,8 @@ use crate::app::{App, Event, Outcome};
 use crate::job::{Job, execute};
 use crate::terminal::Tui;
 use crate::ui;
+use signal_hook::consts::{SIGHUP, SIGTERM};
+use signal_hook::iterator::Signals;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::Instant;
@@ -23,9 +25,22 @@ fn spawn_input(tx: Sender<Event>) {
     });
 }
 
+// A SIGTERM (kill, systemd) or SIGHUP (the terminal went away) must end the loop like Ctrl+C, so the terminal is
+// restored and no jq outlives us; the default action would kill the process on the spot.
+fn spawn_signals(tx: Sender<Event>) -> std::io::Result<()> {
+    let mut signals = Signals::new([SIGTERM, SIGHUP])?;
+    thread::spawn(move || {
+        if signals.forever().next().is_some() {
+            let _ = tx.send(Event::Terminate);
+        }
+    });
+    Ok(())
+}
+
 pub fn event_loop(app: &mut App, mouse: bool) -> std::io::Result<Outcome> {
     let mut tui = Tui::start(mouse)?;
     let (tx, rx) = mpsc::channel();
+    spawn_signals(tx.clone())?;
     spawn_input(tx.clone());
     loop {
         for job in app.take_jobs() {
