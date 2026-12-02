@@ -354,6 +354,44 @@ fn ctrl_space_opens_popup_when_autocomplete_is_off() {
     assert!(app.completion.open);
 }
 
+// Runs jobs to completion like `support::settle`, returning how many path lookups jq was asked for.
+fn settle_counting_path_jobs(app: &mut jqplay::app::App) -> usize {
+    use jqplay::job::{JobKind, execute};
+    let mut lookups = 0;
+    loop {
+        let jobs = app.take_jobs();
+        if jobs.is_empty() {
+            return lookups;
+        }
+        for job in jobs {
+            lookups += usize::from(matches!(job.kind, JobKind::Paths { .. }));
+            app.handle(Event::Reply(execute(job)));
+        }
+    }
+}
+
+#[test]
+fn with_autocomplete_off_paths_are_looked_up_only_when_asked_for() {
+    use jqplay::app::App;
+    use jqplay::cli::Cli;
+    use jqplay::config::{Config, Settings};
+
+    let cli = <Cli as clap::Parser>::parse_from(["jqplay", "--history-file", "", "--no-color"]);
+    let config = Config { autocomplete: Some(false), ..Config::default() };
+    let mut app = App::new(&Settings::resolve(&cli, &config), Some(SAMPLE.into()));
+    assert_eq!(settle_counting_path_jobs(&mut app), 0);
+    // Typing and running a filter does not ask for them either.
+    type_text(&mut app, ".users");
+    flush_debounce(&mut app);
+    assert_eq!(settle_counting_path_jobs(&mut app), 0);
+    assert!(!app.completion.open);
+    // Ctrl+Space does, and the popup opens once they are in.
+    let key = ratatui::crossterm::event::KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL);
+    app.handle(Event::Term(TermEvent::Key(key)));
+    assert_eq!(settle_counting_path_jobs(&mut app), 1);
+    assert!(app.completion.open);
+}
+
 #[test]
 fn autopopup_skips_strings_and_exact_matches() {
     let mut app = app_with(Some(SAMPLE), &[]);

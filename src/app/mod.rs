@@ -110,6 +110,10 @@ pub struct App {
     pretty: Cache<InputKey, Output>,
     run: Cache<RunKey, Output>,
     result_count: Cache<RunKey, ResultCount>,
+    // What the two panes were last built from (the cache key and the colour setting), so a refresh that
+    // changes neither does not rebuild their documents.
+    json_pane_built: Option<(InputKey, bool)>,
+    results_built: Option<(RunKey, bool)>,
     paths: Cache<InputKey, Result<Vec<String>, Output>>,
     inflight: [Option<InFlight>; JobKind::SLOTS],
     outbox: Vec<Job>,
@@ -168,6 +172,8 @@ impl App {
             pretty: Cache::default(),
             run: Cache::default(),
             result_count: Cache::default(),
+            json_pane_built: None,
+            results_built: None,
             paths: Cache::default(),
             inflight: Default::default(),
             outbox: Vec::new(),

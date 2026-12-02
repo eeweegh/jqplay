@@ -1,3 +1,5 @@
+use serde_json::Value;
+use std::collections::{BTreeSet, HashSet};
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -115,6 +117,11 @@ impl Handle {
         running.child = Some(child);
     }
 
+    // Whether a stop was requested, for work that runs in-process and so cannot simply be killed.
+    fn stopped(&self) -> bool {
+        self.lock().stop.is_some()
+    }
+
     fn lock(&self) -> MutexGuard<'_, Running> {
         self.running.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -229,8 +236,13 @@ pub fn pretty(json: &str, slurp: bool, handle: &Handle) -> Output {
     run_filter(json, ".", Options { slurp, color: true, ..Options::default() }, handle)
 }
 
-// Every distinct path in the input; the failing run is returned as is.
+// Every distinct path in the input, as jq-style accessors. Computed in-process from one parse, which is far
+// faster than `JQPATHS_EXPR` (that one is the reference and the fallback for input serde_json cannot read but jq
+// can, such as `NaN`); the failing jq run is returned as is.
 pub fn paths(json: &str, slurp: bool, handle: &Handle) -> Result<Vec<String>, Output> {
+    if let Some(result) = native_paths(json, slurp, handle) {
+        return result;
+    }
     let mut args = vec!["-r".to_string()];
     if slurp {
         args.push("-s".into());
@@ -240,8 +252,80 @@ pub fn paths(json: &str, slurp: bool, handle: &Handle) -> Result<Vec<String>, Ou
     if !out.ok() {
         return Err(out);
     }
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     Ok(out.stdout.lines().filter(|l| seen.insert(*l)).map(str::to_string).collect())
+}
+
+// How many nodes are visited between two looks at the handle (a power of two; `is_multiple_of` needs Rust 1.90,
+// above our MSRV).
+const CANCEL_CHECK_EVERY: usize = 4096;
+
+// None when the input is not something serde_json parses (the caller then asks jq).
+fn native_paths(json: &str, slurp: bool, handle: &Handle) -> Option<Result<Vec<String>, Output>> {
+    let docs =
+        serde_json::Deserializer::from_str(json).into_iter::<Value>().collect::<Result<Vec<_>, _>>().ok()?;
+    let docs = if slurp { vec![Value::Array(docs)] } else { docs };
+    let (mut seen, mut lines) = (HashSet::new(), Vec::new());
+    let mut visited = 0;
+    for doc in &docs {
+        // As in `JQPATHS_EXPR`: each document's paths are sorted and unique before they are turned into accessors.
+        let mut found = BTreeSet::new();
+        if !collect_paths(doc, &mut String::new(), &mut found, &mut visited, handle) {
+            return Some(Err(Output::failed(Status::Cancelled, "jq was cancelled".into())));
+        }
+        for path in found {
+            let line = format!(".{}", path.replace(".[", "["));
+            if !seen.contains(&line) {
+                seen.insert(line.clone());
+                lines.push(line);
+            }
+        }
+    }
+    Some(Ok(lines))
+}
+
+// Adds the path of `value` and of everything below it; `at` is the path so far, joined by dots, with array
+// indexes as `[]` and keys quoted when they are not plain identifiers. False when the handle was stopped.
+fn collect_paths(
+    value: &Value,
+    at: &mut String,
+    found: &mut BTreeSet<String>,
+    visited: &mut usize,
+    handle: &Handle,
+) -> bool {
+    *visited += 1;
+    if *visited & (CANCEL_CHECK_EVERY - 1) == 0 && handle.stopped() {
+        return false;
+    }
+    if !found.contains(at.as_str()) {
+        found.insert(at.clone());
+    }
+    let before = at.len();
+    let mut descend = |segment: &str, child: &Value, at: &mut String| {
+        if !at.is_empty() {
+            at.push('.');
+        }
+        at.push_str(segment);
+        let more = collect_paths(child, at, found, visited, handle);
+        at.truncate(before);
+        more
+    };
+    match value {
+        Value::Array(items) => items.iter().all(|item| descend("[]", item, at)),
+        Value::Object(map) => map.iter().all(|(key, child)| descend(&path_key(key), child, at)),
+        _ => true,
+    }
+}
+
+// A key as a path segment: bare when it is an identifier, else in quotes (not escaped, as jq's own
+// `JQPATHS_EXPR` does).
+fn path_key(key: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    if key.chars().all(plain) && !key.starts_with(|c: char| c.is_ascii_digit()) {
+        key.to_string()
+    } else {
+        format!("\"{key}\"")
+    }
 }
 
 #[cfg(test)]
@@ -377,5 +461,57 @@ mod tests {
         let got = paths("{\"a\":{\"b\":1}}\n{\"a\":{\"b\":2}}", false, &Handle::default()).unwrap();
         assert!(got.contains(&".a".to_string()));
         assert_eq!(got.iter().filter(|p| p.as_str() == ".a.b").count(), 1);
+    }
+
+    // The in-process path list is the one `JQPATHS_EXPR` makes, in the same order.
+    #[test]
+    fn native_paths_match_the_jq_expression() {
+        if !is_available() {
+            return;
+        }
+        let inputs = [
+            r#"{"a":{"b":[1,{"c":2}],"d e":null},"7up":1,"x.y":2,"x.[z":3,"":4,"é":5,"q\"r":6}"#,
+            r#"[{"a":1},{"a":{"b":2}},[1,[2]]]"#,
+            "{\"a\":1}\n{\"b\":{\"a\":[]}}\n[3]\n\"s\"\n5",
+            "[]",
+            "{}",
+            "null",
+            "\"just a string\"",
+        ];
+        for slurp in [false, true] {
+            for input in inputs {
+                let mut args = vec!["-r".to_string()];
+                if slurp {
+                    args.push("-s".into());
+                }
+                args.push(JQPATHS_EXPR.into());
+                let out = run(&args, input, &Handle::default());
+                let mut seen = HashSet::new();
+                let want: Vec<String> =
+                    out.stdout.lines().filter(|l| seen.insert(*l)).map(str::to_string).collect();
+                let got =
+                    native_paths(input, slurp, &Handle::default()).expect("parses").expect("not stopped");
+                assert_eq!(got, want, "slurp={slurp} input={input}");
+            }
+        }
+    }
+
+    #[test]
+    fn input_serde_cannot_read_falls_back_to_jq() {
+        if !is_available() {
+            return;
+        }
+        assert!(native_paths("{\"a\": NaN}", false, &Handle::default()).is_none());
+        let got = paths("{\"a\": NaN}", false, &Handle::default()).unwrap();
+        assert_eq!(got, [".", ".a"]);
+    }
+
+    #[test]
+    fn a_stopped_handle_ends_the_native_walk() {
+        let handle = Handle::default();
+        handle.cancel();
+        let big = format!("[{}]", vec!["1"; 3 * CANCEL_CHECK_EVERY].join(","));
+        let out = paths(&big, false, &handle).unwrap_err();
+        assert!(out.cancelled());
     }
 }

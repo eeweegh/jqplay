@@ -12,7 +12,8 @@ impl App {
             None => {
                 self.status_message = "looking up jq paths...".into();
                 self.completion_pending = true;
-                return;
+                // Not requested up front when autocomplete is off.
+                return self.request_missing();
             }
         };
         let (start, token) = find_current_token(self.editor.text(), self.editor.cursor());

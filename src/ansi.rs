@@ -1,5 +1,6 @@
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use std::borrow::Cow;
 use std::ops::Range;
 
 // Splits `s` at the first complete SGR escape: (text before, params, text after).
@@ -252,10 +253,16 @@ impl Document {
         if needle.is_empty() {
             return found;
         }
+        let mut hay: Vec<char> = Vec::new();
         for (line, range) in self.lines.iter().enumerate() {
             let raw = &self.text[range.clone()];
-            let plain = if self.color { strip_ansi(raw) } else { raw.to_string() };
-            let hay: Vec<char> = plain.chars().map(fold).collect();
+            let plain = if self.color && raw.contains('\x1b') {
+                Cow::Owned(strip_ansi(raw))
+            } else {
+                Cow::Borrowed(raw)
+            };
+            hay.clear();
+            hay.extend(plain.chars().map(fold));
             let mut col = 0;
             while col + needle.len() <= hay.len() {
                 if hay[col..col + needle.len()] == needle[..] {

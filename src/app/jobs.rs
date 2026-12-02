@@ -115,7 +115,8 @@ impl App {
             let options = Options { color: true, ..self.options };
             self.want(JobKind::Run { filter: self.applied_filter.clone(), options });
         }
-        if self.paths.is_stale(&self.input_key()) {
+        // Only completion uses the paths: with it off they are looked up when Ctrl+Space asks.
+        if (self.autocomplete || self.completion_pending) && self.paths.is_stale(&self.input_key()) {
             self.want(JobKind::Paths { slurp });
         }
     }
@@ -132,11 +133,13 @@ impl App {
             match (reply.kind, reply.result) {
                 (JobKind::Validate, JobResult::Output(out)) => self.validity.set(reply.generation, out),
                 (JobKind::Pretty { slurp }, JobResult::Output(out)) if slurp == self.options.slurp => {
+                    self.json_pane_built = None;
                     self.pretty.set((reply.generation, slurp), out);
                 }
                 (JobKind::Run { filter, options }, JobResult::Output(out)) => {
                     let key = (reply.generation, filter, options);
                     if key == self.run_key() {
+                        self.results_built = None;
                         self.run.set(key, out);
                     }
                 }
@@ -154,9 +157,16 @@ impl App {
 
     pub(super) fn rebuild_json_pane(&mut self) {
         if self.blank_json() {
+            self.json_pane_built = None;
             return self.json_pane.set(Document::default(), false);
         }
+        // The pane already shows this input, in this colour: nothing to rebuild.
+        let built = (self.input_key(), self.options.color);
+        if self.json_pane_built.as_ref() == Some(&built) {
+            return;
+        }
         let Some(out) = self.pretty.get(&self.input_key()) else { return };
+        self.json_pane_built = Some(built);
         let (doc, error) = if out.ok() {
             (Document::new(&out.stdout, self.options.color), false)
         } else {
@@ -167,6 +177,7 @@ impl App {
 
     pub(super) fn rebuild_results(&mut self) {
         if self.blank_json() {
+            self.results_built = None;
             self.json_valid = true;
             self.json_count = None;
             self.result_count = Cache::default();
@@ -176,26 +187,33 @@ impl App {
         self.json_valid = validity.ok();
         self.json_count = validity.ok().then(|| validity.stdout.trim().parse().ok()).flatten();
         if !validity.ok() {
+            self.results_built = None;
             self.result_count = Cache::default();
             let doc = error_doc(&validity.stderr, "invalid JSON");
             return self.results_pane.set(doc, true);
         }
         if self.applied_filter.trim().is_empty() {
+            self.results_built = None;
             self.result_count = Cache::default();
             return self.results_pane.set(Document::default(), false);
         }
         let Some(out) = self.run.get(&self.run_key()) else { return };
         if out.ok() {
-            let doc = Document::new(&out.stdout, self.options.color);
             let key = self.run_key();
             if self.result_count.is_stale(&key) {
                 match count_results(&out.stdout, self.options.raw) {
-                    Some(count) => self.result_count.set(key, count),
+                    Some(count) => self.result_count.set(key.clone(), count),
                     None => self.result_count = Cache::default(),
                 }
             }
-            self.results_pane.set(doc, false);
+            // The pane already shows this run, in this colour: nothing to rebuild.
+            let built = (key, self.options.color);
+            if self.results_built.as_ref() != Some(&built) {
+                self.results_pane.set(Document::new(&out.stdout, self.options.color), false);
+                self.results_built = Some(built);
+            }
         } else {
+            self.results_built = None;
             self.result_count = Cache::default();
             self.results_pane.set(error_doc(&out.stderr, "jq error"), true);
         }
